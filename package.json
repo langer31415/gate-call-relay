@@ -1,0 +1,11 @@
+{
+  "name": "gate-call-relay",
+  "private": true,
+  "type": "module",
+  "dependencies": {
+    "mqtt": "^5.10.1"
+  },
+  "devDependencies": {
+    "@netlify/functions": "^4.0.0"
+  }
+}
