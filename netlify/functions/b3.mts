@@ -84,10 +84,11 @@ async function checkCode(code: string): Promise<"ok" | "badcode" | "locked"> {
 
 // Commands the chip understands (the relay has already checked the code):
 //   get | move full|part <angle> | test full|part <rest> <press> | save full|part <rest> <press> | reset full|part
+//   dance | stopdance   (arms take turns, always stopping short of a press)
 async function handleCfg(line: string) {
   const id = "c" + Date.now().toString(36) + Math.random().toString(36).slice(2, 5)
   line = line.trim().replace(/\s+/g, " ")
-  const ok = /^(get|move (full|part) \d{1,3}|(test|save) (full|part) \d{1,3} \d{1,3}|reset (full|part))$/
+  const ok = /^(get|dance|stopdance|move (full|part) \d{1,3}|(test|save) (full|part) \d{1,3} \d{1,3}|reset (full|part))$/
   if (!ok.test(line)) return { id, replies: ["error Unknown command"], queued: false }
   const replies: string[] = []
   if (line === "get") { const v = await getJ<string>("values", ""); if (v) replies.push(v) }
