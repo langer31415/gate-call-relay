@@ -7,6 +7,7 @@
 // Secrets live in Netlify environment variables, never in this public code:
 //   SINRIC_API_KEY     - Sinric Pro API key (shared with Gate 2)
 //   SETTINGS_CODE_B3   - the code for the Button 3 settings panel
+// Phone: a Telnyx number's TeXML app points at /api/b3/call?ch=<link key>; allowed callers press "full".
 // The page link key and the chip's token are only stored here as SHA-256 hashes.
 import type { Config } from "@netlify/functions"
 import { getStore } from "@netlify/blobs"
@@ -18,6 +19,12 @@ const DEVICES: Record<string, string> = {     // Sinric Pro device ids (not secr
 }
 const LINK_HASH = "b0b5a952f101e2673b94bea91ba25e955d61f960a054e7fc2fc8c26e4bea41df"
 const CHIP_HASH = "ab006bc090e2ce9cd4f64c1bdb989d2d2c30b6740067a81263fe6cffe15dd8e7"
+// Phone calls to the Button 3 Telnyx number: only these callers press "full" (call is rejected, so it costs nothing)
+const CALLERS = ["+447514196098", "+442082022277"]
+const REJECT = `<?xml version="1.0" encoding="UTF-8"?>
+<Response>
+    <Reject reason="busy"/>
+</Response>`
 
 const CORS = {
   "access-control-allow-origin": "*",
@@ -71,6 +78,38 @@ async function addReplies(list: { id: string; msg: string }[]) {
   await setJ("replies", all.slice(-40))
 }
 
+function normalizeNum(s: string): string {
+  let d = (s || "").replace(/\D/g, "")
+  if (d.startsWith("00")) d = d.slice(2)
+  else if (d.startsWith("0")) d = "44" + d.slice(1)
+  return d.length >= 8 && d.length <= 15 ? "+" + d : ""
+}
+const mask = (n: string | null) => (n ? n.replace(/\d(?=\d{3})/g, "•") : "unknown")
+
+async function press(which: string, source: string) {
+  const id = "p" + Date.now().toString(36)
+  const pids = await getJ<Record<string, string>>("pressIds", {})
+  pids[which] = id
+  await setJ("pressIds", pids)
+  const r = await sinric(which, "On")
+  console.log(`press ${which} (${source}) -> sinric ${r.ok ? "ok" : "FAILED " + r.msg}`)
+  return { id, ok: r.ok, msg: r.ok ? "sent" : "Button 3 is offline or not reachable" }
+}
+
+// Telnyx TeXML webhook: https://eli-gate-call-relay.netlify.app/api/b3/call?ch=<Button 3 link key>
+async function handleCall(req: Request, url: URL) {
+  const ch = url.searchParams.get("ch") || ""
+  let from = url.searchParams.get("From")
+  if (req.method === "POST") { try { from = (await req.formData()).get("From")?.toString() ?? from } catch {} }
+  if (!sameHash(ch, LINK_HASH)) console.log("b3 call with wrong channel key; caller", mask(from))
+  else {
+    const n = normalizeNum(from || "")
+    if (!n || !CALLERS.includes(n)) console.log(`b3 call from ${mask(from)}: not allowed, ignored`)
+    else { const r = await press("full", "phone " + mask(n)); console.log(`b3 call from ${mask(n)}: ${r.ok ? "press sent" : r.msg}`) }
+  }
+  return new Response(REJECT, { status: 200, headers: { "content-type": "text/xml; charset=utf-8" } })
+}
+
 async function checkCode(code: string): Promise<"ok" | "badcode" | "locked"> {
   const lock = await getJ<{ bad: number; until: number }>("lock", { bad: 0, until: 0 })
   if (lock.until > Date.now()) return "locked"
@@ -120,6 +159,7 @@ export default async (req: Request) => {
   const url = new URL(req.url)
   const route = url.pathname.replace(/\/+$/, "")
   if (req.method === "OPTIONS") return new Response(null, { status: 204, headers: CORS })
+  if (route === "/api/b3/call") return handleCall(req, url)
   let body: any = {}
   if (req.method === "POST") { try { body = await req.json() } catch { body = {} } }
 
@@ -131,13 +171,8 @@ export default async (req: Request) => {
   if (route === "/api/b3/press" && req.method === "POST") {
     const which = String(body.b ?? url.searchParams.get("b") ?? "")
     if (!DEVICES[which]) return json({ ok: false, msg: "Unknown button" }, 400)
-    const id = "p" + Date.now().toString(36)
-    const pids = await getJ<Record<string, string>>("pressIds", {})
-    pids[which] = id
-    await setJ("pressIds", pids)
-    const r = await sinric(which, "On")
-    console.log(`press ${which} -> sinric ${r.ok ? "ok" : "FAILED " + r.msg}`)
-    return json({ id, ok: r.ok, msg: r.ok ? "sent" : "Button 3 is offline or not reachable" }, r.ok ? 200 : 502)
+    const r = await press(which, "web page")
+    return json(r, r.ok ? 200 : 502)
   }
 
   if (route === "/api/b3/status") {
@@ -155,6 +190,6 @@ export default async (req: Request) => {
 }
 
 export const config: Config = {
-  path: ["/api/b3/press", "/api/b3/status", "/api/b3/cfg", "/api/b3/chip"],
+  path: ["/api/b3/press", "/api/b3/status", "/api/b3/cfg", "/api/b3/chip", "/api/b3/call"],
   method: ["GET", "POST", "OPTIONS"],
 }
