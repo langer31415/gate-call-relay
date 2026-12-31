@@ -7,7 +7,8 @@
 // Secrets live in Netlify environment variables, never in this public code:
 //   SINRIC_API_KEY     - Sinric Pro API key (shared with Gate 2)
 //   SETTINGS_CODE_B3   - the code for the Button 3 settings panel
-// Phone: a Telnyx number's TeXML app points at /api/b3/call?ch=<link key>; allowed callers press "full".
+// Phone: a Telnyx number's TeXML app points at /api/b3/call?ch=<link key>; approved callers press "full".
+// Gate phone: MacroDroid posts every call/text to /api/b3/phone; approved numbers/names open the gate.
 // The page link key and the chip's token are only stored here as SHA-256 hashes.
 import type { Config } from "@netlify/functions"
 import { getStore } from "@netlify/blobs"
@@ -19,8 +20,11 @@ const DEVICES: Record<string, string> = {     // Sinric Pro device ids (not secr
 }
 const LINK_HASH = "b0b5a952f101e2673b94bea91ba25e955d61f960a054e7fc2fc8c26e4bea41df"
 const CHIP_HASH = "ab006bc090e2ce9cd4f64c1bdb989d2d2c30b6740067a81263fe6cffe15dd8e7"
-// Phone calls to the Button 3 Telnyx number: only these callers press "full" (call is rejected, so it costs nothing)
-const CALLERS = ["+447514196098", "+442082022277"]
+// Approved phones: managed from the Button 3 settings page (code-protected) and stored in Netlify Blobs.
+// Calls from an approved number press "full"; texts from one press "part".
+type Phone = { n: string; name: string }
+const DEFAULT_PHONES: Phone[] = [{ n: "+447514196098", name: "Eli Erlanger" }, { n: "+442082022277", name: "" }]
+const MAX_PHONES = 30
 const REJECT = `<?xml version="1.0" encoding="UTF-8"?>
 <Response>
     <Reject reason="busy"/>
@@ -96,6 +100,32 @@ async function press(which: string, source: string) {
   return { id, ok: r.ok, msg: r.ok ? "sent" : "Button 3 is offline or not reachable" }
 }
 
+const phones = () => getJ<Phone[]>("phones", DEFAULT_PHONES)
+const clean = (s: string) => (s || "").toLowerCase().replace(/[^a-z0-9]+/g, " ").trim()
+// "from" can be a phone number (calls, SMS) or a contact name / notification title (chat messages)
+async function approved(from: string): Promise<Phone | null> {
+  const list = await phones()
+  const n = normalizeNum(from)
+  if (n) { const hit = list.find((p) => p.n === n); if (hit) return hit }
+  const t = clean(from)
+  if (t) { const hit = list.find((p) => p.name && clean(p.name) === t); if (hit) return hit }
+  return null
+}
+
+// Gate phone (MacroDroid) webhook: POST { k, from, kind: "call" | "text" }
+async function handlePhone(body: any) {
+  const kind = body.kind === "text" ? "text" : "call"
+  const from = String(body.from ?? "").slice(0, 80)
+  const hit = await approved(from)
+  if (!hit) { console.log(`phone ${kind} from ${mask(from)}: not approved`); return json({ ok: false, allowed: false }) }
+  const which = kind === "text" ? "part" : "full"
+  const last = await getJ<Record<string, number>>("phoneLast", {})
+  if (Date.now() - (last[which] || 0) < 6000) return json({ ok: true, allowed: true, msg: "duplicate ignored" })
+  last[which] = Date.now(); await setJ("phoneLast", last)
+  const r = await press(which, `${kind} ${mask(hit.n)}`)
+  return json({ ...r, allowed: true }, r.ok ? 200 : 502)
+}
+
 // Telnyx TeXML webhook: https://eli-gate-call-relay.netlify.app/api/b3/call?ch=<Button 3 link key>
 async function handleCall(req: Request, url: URL) {
   const ch = url.searchParams.get("ch") || ""
@@ -104,7 +134,7 @@ async function handleCall(req: Request, url: URL) {
   if (!sameHash(ch, LINK_HASH)) console.log("b3 call with wrong channel key; caller", mask(from))
   else {
     const n = normalizeNum(from || "")
-    if (!n || !CALLERS.includes(n)) console.log(`b3 call from ${mask(from)}: not allowed, ignored`)
+    if (!n || !(await phones()).some((p) => p.n === n)) console.log(`b3 call from ${mask(from)}: not allowed, ignored`)
     else { const r = await press("full", "phone " + mask(n)); console.log(`b3 call from ${mask(n)}: ${r.ok ? "press sent" : r.msg}`) }
   }
   return new Response(REJECT, { status: 200, headers: { "content-type": "text/xml; charset=utf-8" } })
@@ -127,10 +157,28 @@ async function checkCode(code: string): Promise<"ok" | "badcode" | "locked"> {
 async function handleCfg(line: string) {
   const id = "c" + Date.now().toString(36) + Math.random().toString(36).slice(2, 5)
   line = line.trim().replace(/\s+/g, " ")
+  const [cmd0, ...rest0] = line.split(" ")
+  if (cmd0 === "phones" || cmd0 === "addphone" || cmd0 === "delphone") {
+    let list = await phones()
+    if (cmd0 !== "phones") {
+      const n = normalizeNum(rest0[0] || "")
+      if (!n) return { id, replies: ["error That doesn't look like a phone number"], queued: false }
+      list = list.filter((p) => p.n !== n)
+      if (cmd0 === "addphone") {
+        if (list.length >= MAX_PHONES) return { id, replies: ["error The list is full (30 numbers)"], queued: false }
+        list.push({ n, name: rest0.slice(1).join(" ").replace(/[^\p{L}\p{N} .'-]/gu, "").slice(0, 40) })
+      }
+      await setJ("phones", list)
+    }
+    return { id, replies: ["phones " + JSON.stringify(list)], queued: false }
+  }
   const ok = /^(get|dance|stopdance|move (full|part) \d{1,3}|(test|save) (full|part) \d{1,3} \d{1,3}|reset (full|part))$/
   if (!ok.test(line)) return { id, replies: ["error Unknown command"], queued: false }
   const replies: string[] = []
-  if (line === "get") { const v = await getJ<string>("values", ""); if (v) replies.push(v) }
+  if (line === "get") {
+    replies.push("phones " + JSON.stringify(await phones()))
+    const v = await getJ<string>("values", ""); if (v) replies.push(v)
+  }
   const queue = await getJ<{ id: string; c: string }[]>("queue", [])
   queue.push({ id, c: line })
   await setJ("queue", queue.slice(-20))
@@ -175,6 +223,8 @@ export default async (req: Request) => {
     return json(r, r.ok ? 200 : 502)
   }
 
+  if (route === "/api/b3/phone" && req.method === "POST") return handlePhone(body)
+
   if (route === "/api/b3/status") {
     const since = Number(url.searchParams.get("since") || 0)
     const replies = (await getJ<Reply[]>("replies", [])).filter((r) => r.t > since)
@@ -184,12 +234,12 @@ export default async (req: Request) => {
   if (route === "/api/b3/cfg" && req.method === "POST") {
     const c = await checkCode(String(body.code || ""))
     if (c !== "ok") return json({ id: "", replies: [c], queued: false })
-    return json(await handleCfg(String(body.cmd || "get").slice(0, 60)))
+    return json(await handleCfg(String(body.cmd || "get").slice(0, 80)))
   }
   return json({ error: "not found" }, 404)
 }
 
 export const config: Config = {
-  path: ["/api/b3/press", "/api/b3/status", "/api/b3/cfg", "/api/b3/chip", "/api/b3/call"],
+  path: ["/api/b3/press", "/api/b3/status", "/api/b3/cfg", "/api/b3/chip", "/api/b3/call", "/api/b3/phone"],
   method: ["GET", "POST", "OPTIONS"],
 }
